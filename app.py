@@ -5,23 +5,15 @@ import numpy as np
 
 # --- KONFIGURACE STRÁNKY ---
 st.set_page_config(
-    page_title="Top 5 Leagues Predictor",
+    page_title="Pro Football Analyzer",
     page_icon="⚽",
     layout="wide"
 )
 
-# --- DEFINICE TOP LIG (ID podle API-Football) ---
-TARGET_LEAGUES = [
-    39,   # Premier League (England)
-    140,  # La Liga (Spain)
-    78,   # Bundesliga (Germany)
-    135,  # Serie A (Italy)
-    61,   # Ligue 1 (France)
-    2,    # UEFA Champions League (Bonus)
-    3     # UEFA Europa League (Bonus)
-]
+# --- DEFINICE TOP LIG ---
+TARGET_LEAGUES = [39, 140, 78, 135, 61, 2, 3] # PL, LaLiga, BL, SerieA, L1, UCL, UEL
 
-# --- TŘÍDA PRO ZPRACOVÁNÍ DAT ---
+# --- DATA ENGINE ---
 class FootballDataEngine:
     def __init__(self, api_key):
         self.api_key = api_key
@@ -29,310 +21,233 @@ class FootballDataEngine:
         self.headers = {
             "x-apisports-key": self.api_key
         }
+        # Cache pro tabulky lig (aby se nestahovaly pro kazdy zapas znovu)
+        if 'standings_cache' not in st.session_state:
+            st.session_state['standings_cache'] = {}
 
     def get_live_fixtures(self):
-        """Stáhne zápasy a vyfiltruje pouze TOP ligy."""
+        """Stáhne live zápasy z Top lig."""
         url = f"{self.base_url}/fixtures"
-        querystring = {"live": "all"} 
-        
+        querystring = {"live": "all"}
         try:
             response = requests.get(url, headers=self.headers, params=querystring)
             data = response.json()
             
-            if "errors" in data and data["errors"]:
-                st.error(f"API Error: {data['errors']}")
-                return []
-                
             fixtures = []
             if 'response' in data:
                 for item in data['response']:
-                    # 1. FILTR STAVU (Pouze 1. poločas, Poločas, 2. poločas)
-                    status = item['fixture']['status']['short']
-                    if status not in ['1H', 'HT', '2H']:
-                        continue
-                        
-                    # 2. FILTR LIGY (Pouze TOP 5 + UCL/UEL)
-                    league_id = item['league']['id']
-                    if league_id in TARGET_LEAGUES:
+                    # Filtr stavu a ligy
+                    if item['fixture']['status']['short'] in ['1H', 'HT', '2H'] and \
+                       item['league']['id'] in TARGET_LEAGUES:
                         fixtures.append(item)
-                        
             return fixtures
         except Exception as e:
-            st.error(f"Chyba při stahování zápasů: {e}")
+            st.error(f"Chyba API: {e}")
             return []
+
+    def get_standings_rank(self, league_id, season, team_id):
+        """Zjistí pozici týmu v tabulce. Používá cache."""
+        cache_key = f"{league_id}_{season}"
+        
+        # 1. Zkusíme najít tabulku v cache
+        if cache_key not in st.session_state['standings_cache']:
+            # Pokud není, stáhneme ji
+            url = f"{self.base_url}/standings"
+            params = {"league": league_id, "season": season}
+            try:
+                resp = requests.get(url, headers=self.headers, params=params).json()
+                if resp['response']:
+                    # Uložíme mapování {team_id: rank}
+                    rank_map = {}
+                    standings = resp['response'][0]['league']['standings']
+                    # API vrací standings jako list listů (skupiny) nebo jeden list
+                    for group in standings:
+                        for team_row in group:
+                            rank_map[team_row['team']['id']] = team_row['rank']
+                    st.session_state['standings_cache'][cache_key] = rank_map
+                else:
+                    st.session_state['standings_cache'][cache_key] = {}
+            except:
+                return "?"
+
+        # 2. Vrátíme pozici z cache
+        return st.session_state['standings_cache'][cache_key].get(team_id, "?")
 
     def get_fixture_stats(self, fixture_id):
         url = f"{self.base_url}/fixtures/statistics"
-        querystring = {"fixture": fixture_id}
         try:
-            response = requests.get(url, headers=self.headers, params=querystring)
-            return response.json().get('response', [])
+            return requests.get(url, headers=self.headers, params={"fixture": fixture_id}).json().get('response', [])
         except:
             return []
 
     def get_fixture_events(self, fixture_id):
         url = f"{self.base_url}/fixtures/events"
-        querystring = {"fixture": fixture_id}
         try:
-            response = requests.get(url, headers=self.headers, params=querystring)
-            return response.json().get('response', [])
+            return requests.get(url, headers=self.headers, params={"fixture": fixture_id}).json().get('response', [])
         except:
             return []
 
-# --- POKROČILÁ ANALYTIKA ---
+# --- ANALYTIKA ---
 class MatchAnalyzer:
     @staticmethod
     def safe_get(stats_list, type_name):
         if not stats_list: return 0
         val = next((item['value'] for item in stats_list if item['type'] == type_name), 0)
-        if val is None: return 0
-        if isinstance(val, str) and '%' in val:
-            return float(val.replace('%', ''))
-        return float(val)
+        return float(val.replace('%', '')) if isinstance(val, str) and '%' in val else float(val) if val else 0
 
     @staticmethod
-    def calculate_proxy_xg(stats, events, team_id):
-        W_PENALTY = 0.79
-        W_SHOT_INSIDE = 0.13
-        W_SHOT_OUTSIDE = 0.03
-        W_SHOT_ON_TARGET_BONUS = 0.15
+    def calculate_metrics(stats_h, stats_a, events, h_id, a_id):
+        # Pomocná funkce pro extrakci všech metrik najednou
+        metrics = {}
         
-        shots_inside = MatchAnalyzer.safe_get(stats, "Shots insidebox")
-        shots_outside = MatchAnalyzer.safe_get(stats, "Shots outsidebox")
-        shots_on_goal = MatchAnalyzer.safe_get(stats, "Shots on Goal")
-        
-        penalty_count = 0
-        for e in events:
-            if e['team']['id'] == team_id and e['type'] == 'Goal' and e['detail'] == 'Penalty':
-                penalty_count += 1
-            elif e['team']['id'] == team_id and e['type'] == 'Missed Penalty':
-                penalty_count += 1
+        # 1. Základní střelba
+        metrics['sog_h'] = MatchAnalyzer.safe_get(stats_h, "Shots on Goal")
+        metrics['sog_a'] = MatchAnalyzer.safe_get(stats_a, "Shots on Goal")
+        metrics['total_shots_h'] = MatchAnalyzer.safe_get(stats_h, "Total Shots")
+        metrics['total_shots_a'] = MatchAnalyzer.safe_get(stats_a, "Total Shots")
+        metrics['da_h'] = MatchAnalyzer.safe_get(stats_h, "Dangerous Attacks")
+        metrics['da_a'] = MatchAnalyzer.safe_get(stats_a, "Dangerous Attacks")
+        metrics['corners_h'] = MatchAnalyzer.safe_get(stats_h, "Corner Kicks")
+        metrics['corners_a'] = MatchAnalyzer.safe_get(stats_a, "Corner Kicks")
 
-        raw_xg = (shots_inside * W_SHOT_INSIDE) + (shots_outside * W_SHOT_OUTSIDE)
-        accuracy_bonus = shots_on_goal * W_SHOT_ON_TARGET_BONUS
-        penalty_xg = penalty_count * W_PENALTY
-        
-        return round(raw_xg + accuracy_bonus + penalty_xg, 2)
-
-    @staticmethod
-    def calculate_pressure_index(stats):
-        da = MatchAnalyzer.safe_get(stats, "Dangerous Attacks")
-        corners = MatchAnalyzer.safe_get(stats, "Corner Kicks")
-        sog = MatchAnalyzer.safe_get(stats, "Shots on Goal")
-        possession = MatchAnalyzer.safe_get(stats, "Ball Possession")
-        
-        possession_diff = max(0, possession - 50)
-        pi = (da * 1.0) + (corners * 3.0) + (sog * 5.0) + (possession_diff * 0.5)
-        return round(pi, 1)
-
-    @staticmethod
-    def predict_goals(current_home_goals, current_away_goals, home_xg, away_xg, home_pi, away_pi, elapsed, has_red_card_home, has_red_card_away):
-        lambda_prior_match = 2.8 # Mírně zvýšeno pro Top ligy (padá víc gólů)
-        time_scaling_factor = 90 / max(elapsed, 15)
-        
-        lambda_live_home = home_xg * time_scaling_factor
-        lambda_live_away = away_xg * time_scaling_factor
-        
-        if home_pi > 40: lambda_live_home += 0.25
-        if away_pi > 40: lambda_live_away += 0.25
-
-        home_multiplier = 1.0
-        away_multiplier = 1.0
-        score_diff = current_home_goals - current_away_goals
-        
-        if score_diff == 0:
-            home_multiplier, away_multiplier = 1.1, 1.1
-        elif score_diff == -1:
-            home_multiplier, away_multiplier = 1.35, 0.90
-        elif score_diff == 1:
-            home_multiplier, away_multiplier = 0.90, 1.35
-        elif abs(score_diff) >= 3:
-            home_multiplier, away_multiplier = 0.6, 0.6
+        # 2. xG Proxy Calculation
+        def calc_xg(shots_in, shots_out, sog, t_id):
+            penalties = sum(1 for e in events if e['type']=='Goal' and e['detail']=='Penalty' and e['team']['id']==t_id)
+            return round((shots_in * 0.13) + (shots_out * 0.03) + (sog * 0.15) + (penalties * 0.79), 2)
             
-        if has_red_card_home: home_multiplier *= 0.55
-        if has_red_card_away: away_multiplier *= 0.55
+        metrics['xg_h'] = calc_xg(MatchAnalyzer.safe_get(stats_h, "Shots insidebox"), 
+                                  MatchAnalyzer.safe_get(stats_h, "Shots outsidebox"), metrics['sog_h'], h_id)
+        metrics['xg_a'] = calc_xg(MatchAnalyzer.safe_get(stats_a, "Shots insidebox"), 
+                                  MatchAnalyzer.safe_get(stats_a, "Shots outsidebox"), metrics['sog_a'], a_id)
 
-        weight_live = min(elapsed / 90.0 + 0.2, 0.8) 
-        weight_prior = 1.0 - weight_live
-        
-        pred_home_final = ( (lambda_prior_match/2 * weight_prior) + (lambda_live_home * weight_live) ) * home_multiplier
-        pred_away_final = ( (lambda_prior_match/2 * weight_prior) + (lambda_live_away * weight_live) ) * away_multiplier
-        
-        final_home = max(current_home_goals, pred_home_final)
-        final_away = max(current_away_goals, pred_away_final)
-        
-        return round(final_home + final_away, 2)
+        # 3. Pressure Index
+        def calc_pi(da, corn, sog, poss):
+            return round((da * 1) + (corn * 3) + (sog * 5) + (max(0, poss-50) * 0.5), 1)
+            
+        metrics['pi_h'] = calc_pi(metrics['da_h'], metrics['corners_h'], metrics['sog_h'], MatchAnalyzer.safe_get(stats_h, "Ball Possession"))
+        metrics['pi_a'] = calc_pi(metrics['da_a'], metrics['corners_a'], metrics['sog_a'], MatchAnalyzer.safe_get(stats_a, "Ball Possession"))
+
+        return metrics
 
 # --- UI LOGIKA ---
-st.title("⚽ Top 5 Leagues Live Predictor")
-st.markdown("Filtr: **Premier League, La Liga, Bundesliga, Serie A, Ligue 1** (+ Champions/Europa League)")
+st.title("⚽ Pro Football Analyzer: Top Leagues")
 
-# Načtení klíče
-api_key = None
-if "FOOTBALL_API_KEY" in st.secrets:
-    api_key = st.secrets["FOOTBALL_API_KEY"]
-    st.sidebar.success("🔑 API Key aktivní")
-else:
-    api_key = st.sidebar.text_input("Zadej API Key", type="password")
+# Načtení API Key
+api_key = st.secrets.get("FOOTBALL_API_KEY") or st.sidebar.text_input("Zadej API Key", type="password")
 
 if api_key:
     engine = FootballDataEngine(api_key)
     
-    if st.button("Načíst Top 5 Lig", type="primary"):
-        with st.spinner("Hledám zápasy v top ligách..."):
+    if st.button("🚀 Načíst data a analyzovat", type="primary"):
+        with st.spinner("Stahuji zápasy, statistiky a tabulky lig..."):
             fixtures = engine.get_live_fixtures()
             
             if not fixtures:
-                st.warning("Právě se nehraje žádný zápas v Top 5 ligách (nebo není HT/Live).")
+                st.warning("Žádné aktivní zápasy v Top 5 ligách.")
             else:
-                match_data = []
-                progress_bar = st.progress(0)
+                data_rows = []
+                prog = st.progress(0)
                 
-                for idx, f in enumerate(fixtures):
+                for i, f in enumerate(fixtures):
                     fid = f['fixture']['id']
-                    league_name = f['league']['name'] # Přidáme název ligy
-                    home = f['teams']['home']['name']
-                    away = f['teams']['away']['name']
-                    home_id = f['teams']['home']['id']
-                    away_id = f['teams']['away']['id']
-                    status = f['fixture']['status']['short']
-                    elapsed = f['fixture']['status']['elapsed']
-                    score = f"{f['goals']['home']} - {f['goals']['away']}"
+                    season = f['league']['season']
+                    lid = f['league']['id']
                     
-                    goals_home = f['goals']['home'] if f['goals']['home'] is not None else 0
-                    goals_away = f['goals']['away'] if f['goals']['away'] is not None else 0
+                    # Týmy a ID
+                    h_team = f['teams']['home']
+                    a_team = f['teams']['away']
                     
-                    stats_raw = engine.get_fixture_stats(fid)
-                    events_raw = engine.get_fixture_events(fid)
+                    # 1. Získat postavení v tabulce (Relative Strength)
+                    rank_h = engine.get_standings_rank(lid, season, h_team['id'])
+                    rank_a = engine.get_standings_rank(lid, season, a_team['id'])
                     
+                    # 2. Statistiky
+                    stats = engine.get_fixture_stats(fid)
+                    events = engine.get_fixture_events(fid)
+                    
+                    h_stats, a_stats = [], []
                     has_stats = False
-                    stats_home, stats_away = [], []
-                    
-                    if stats_raw and len(stats_raw) == 2:
+                    if stats and len(stats) == 2:
                         has_stats = True
-                        if stats_raw[0]['team']['id'] == home_id:
-                            stats_home = stats_raw[0]['statistics']
-                            stats_away = stats_raw[1]['statistics']
+                        if stats[0]['team']['id'] == h_team['id']:
+                            h_stats, a_stats = stats[0]['statistics'], stats[1]['statistics']
                         else:
-                            stats_home = stats_raw[1]['statistics']
-                            stats_away = stats_raw[0]['statistics']
+                            h_stats, a_stats = stats[1]['statistics'], stats[0]['statistics']
                     
+                    # 3. Analýza
                     analyzer = MatchAnalyzer()
+                    m = analyzer.calculate_metrics(h_stats, a_stats, events, h_team['id'], a_team['id'])
                     
+                    # 4. Signály a Logika
+                    signal = ""
+                    
+                    # Favorit v problémech (Pokud je tým v Top 5 a hraje proti týmu pod 15. místem a nevyhrává)
+                    is_fav_h = isinstance(rank_h, int) and rank_h <= 5
+                    is_dog_a = isinstance(rank_a, int) and rank_a >= 15
+                    score_h, score_a = f['goals']['home'] or 0, f['goals']['away'] or 0
+                    
+                    # Logika signálů
                     if has_stats:
-                        red_home = any(e['type'] == 'Card' and e['detail'] == 'Red Card' and e['team']['id'] == home_id for e in events_raw)
-                        red_away = any(e['type'] == 'Card' and e['detail'] == 'Red Card' and e['team']['id'] == away_id for e in events_raw)
+                        # OVER Signál
+                        if (score_h + score_a == 0) and (m['pi_h'] + m['pi_a'] > 80) and (m['xg_h'] + m['xg_a'] > 1.5):
+                            signal = "🔥 OVER POTENTIAL"
                         
-                        xg_home = analyzer.calculate_proxy_xg(stats_home, events_raw, home_id)
-                        xg_away = analyzer.calculate_proxy_xg(stats_away, events_raw, away_id)
-                        pi_home = analyzer.calculate_pressure_index(stats_home)
-                        pi_away = analyzer.calculate_pressure_index(stats_away)
-                        
-                        pred_total = analyzer.predict_goals(
-                            goals_home, goals_away, xg_home, xg_away, pi_home, pi_away, 
-                            elapsed if elapsed else 45, red_home, red_away
-                        )
-                        
-                        # SIGNÁLY
-                        signal = "-"
-                        total_pi = pi_home + pi_away
-                        total_xg = xg_home + xg_away
-                        
-                        if goals_home + goals_away == 0 and total_pi > 80 and total_xg > 1.5 and (elapsed is not None and elapsed >= 35):
-                            signal = "🔥 OVER (Pressure)"
-                        elif (goals_home == 0 and goals_away == 1 and pi_home > pi_away * 2) or \
-                             (goals_away == 0 and goals_home == 1 and pi_away > pi_home * 2):
-                            signal = "⚡ Late Goal Fav"
-                        
-                        sog_total = MatchAnalyzer.safe_get(stats_home, "Shots on Goal") + MatchAnalyzer.safe_get(stats_away, "Shots on Goal")
-                        da_total = MatchAnalyzer.safe_get(stats_home, "Dangerous Attacks") + MatchAnalyzer.safe_get(stats_away, "Dangerous Attacks")
-                        
-                        if sog_total < 2 and da_total < 30 and (elapsed is not None and elapsed > 25):
-                            signal = "❄️ UNDER (Dead)"
+                        # Favorit Losing
+                        if (is_fav_h and score_h <= score_a) and (m['pi_h'] > m['pi_a']*1.5):
+                            signal = "⚠️ FAVORIT TRÁPÍ"
+                        elif (isinstance(rank_a, int) and rank_a <= 5 and score_a <= score_h) and (m['pi_a'] > m['pi_h']*1.5):
+                            signal = "⚠️ FAVORIT TRÁPÍ"
+                            
+                        # Dead Game
+                        if (m['sog_h'] + m['sog_a'] < 2) and (f['fixture']['status']['elapsed'] > 30):
+                            signal = "💤 DEAD GAME"
 
-                        xg_display = f"{xg_home} - {xg_away}"
-                        pi_display = f"{pi_home} - {pi_away}"
-                        pred_display = pred_total
-                    else:
-                        # Top ligy by měly mít statistiky vždy, ale pro jistotu
-                        xg_display, pi_display = "No Data", "No Data"
-                        pred_display = 0
-                        signal = "⚠️ No Stats"
-                        xg_home, xg_away, pi_home, pi_away = 0,0,0,0
-                        luck_home, luck_away = 0,0
-
-                    match_data.append({
-                        "Fixture ID": fid,
-                        "Liga": league_name,
-                        "Čas": f"{elapsed}'",
-                        "Domácí": home,
-                        "Skóre": score,
-                        "Hosté": away,
-                        "xG (H-A)": xg_display,
-                        "PI (H-A)": pi_display,
-                        "Predikce": pred_display,
+                    # Formatovani radku
+                    data_rows.append({
+                        "League": f['league']['name'],
+                        "Time": f"{f['fixture']['status']['elapsed']}'",
+                        "Home": h_team['name'],
+                        "Tabulka": f"({rank_h}.) vs ({rank_a}.)", # NOVÉ: Pozice v lize
+                        "Score": f"{score_h} - {score_a}",
+                        "Away": a_team['name'],
+                        "SoG": f"{int(m['sog_h'])} - {int(m['sog_a'])}", # NOVÉ: Střely na bránu
+                        "Total Shots": f"{int(m['total_shots_h'])} - {int(m['total_shots_a'])}", # NOVÉ: Všechny střely
+                        "xG": f"{m['xg_h']} - {m['xg_a']}",
+                        "PI": f"{m['pi_h']} - {m['pi_a']}",
                         "Signal": signal,
-                        "_stats_home": stats_home, "_stats_away": stats_away,
-                        "_xg_home": xg_home, "_xg_away": xg_away,
-                        "_pi_home": pi_home, "_pi_away": pi_away,
-                        "_luck_home": goals_home - xg_home, "_luck_away": goals_away - xg_away
+                        "_stats": m # hidden data pro detail
                     })
-                    progress_bar.progress((idx + 1) / len(fixtures))
+                    prog.progress((i+1)/len(fixtures))
+                
+                prog.empty()
+                st.session_state['data'] = pd.DataFrame(data_rows)
 
-                progress_bar.empty()
-                st.session_state['match_data_top5'] = match_data
-
-    # --- ZOBRAZENÍ ---
-    if 'match_data_top5' in st.session_state and st.session_state['match_data_top5']:
-        df = pd.DataFrame(st.session_state['match_data_top5'])
+    # --- ZOBRAZENÍ TABULKY ---
+    if 'data' in st.session_state and not st.session_state['data'].empty:
+        df = st.session_state['data']
         
-        def highlight_signal(val):
-            if '🔥' in val or '⚡' in val: return 'background-color: #d4edda; color: #155724; font-weight: bold'
-            if '❄️' in val: return 'background-color: #f8d7da; color: #721c24; font-weight: bold'
+        # Stylování tabulky
+        def color_signals(val):
+            if '🔥' in val: return 'background-color: #d4edda; color: #155724; font-weight: bold'
+            if '⚠️' in val: return 'background-color: #fff3cd; color: #856404; font-weight: bold'
+            if '💤' in val: return 'background-color: #f8d7da; color: #721c24'
             return ''
 
-        st.dataframe(
-            df[["Liga", "Čas", "Domácí", "Skóre", "Hosté", "Predikce", "Signal", "xG (H-A)", "PI (H-A)"]]
-            .style.map(highlight_signal, subset=['Signal']),
-            use_container_width=True
-        )
+        st.subheader("Přehled zápasů")
         
-        # Detail view
-        st.markdown("---")
-        match_ids = df['Fixture ID'].values
-        if len(match_ids) > 0:
-            selected_id = st.selectbox("Detail zápasu:", match_ids, format_func=lambda x: f"{df[df['Fixture ID']==x]['Domácí'].values[0]} vs {df[df['Fixture ID']==x]['Hosté'].values[0]}")
-            
-            if selected_id:
-                row = df[df['Fixture ID'] == selected_id].iloc[0]
-                
-                c1, c2, c3 = st.columns(3)
-                with c1:
-                    st.metric("Domácí xG", row['_xg_home'], delta=f"{row['_luck_home']:.2f} Luck")
-                    st.metric("Pressure Index (H)", row['_pi_home'])
-                with c2:
-                    st.markdown(f"<h2 style='text-align: center'>{row['Skóre']}</h2>", unsafe_allow_html=True)
-                    st.caption(row['Liga'])
-                    st.metric("Predikce Total", row['Predikce'])
-                with c3:
-                    st.metric("Hosté xG", row['_xg_away'], delta=f"{row['_luck_away']:.2f} Luck")
-                    st.metric("Pressure Index (A)", row['_pi_away'])
-                
-                # Graf
-                st.bar_chart(pd.DataFrame({
-                    "Metric": ["Střely na bránu", "Mimo", "Vápno", "Rohy"],
-                    "Domácí": [
-                        MatchAnalyzer.safe_get(row['_stats_home'], "Shots on Goal"),
-                        MatchAnalyzer.safe_get(row['_stats_home'], "Shots off Goal"),
-                        MatchAnalyzer.safe_get(row['_stats_home'], "Shots insidebox"),
-                        MatchAnalyzer.safe_get(row['_stats_home'], "Corner Kicks")
-                    ],
-                    "Hosté": [
-                        MatchAnalyzer.safe_get(row['_stats_away'], "Shots on Goal"),
-                        MatchAnalyzer.safe_get(row['_stats_away'], "Shots off Goal"),
-                        MatchAnalyzer.safe_get(row['_stats_away'], "Shots insidebox"),
-                        MatchAnalyzer.safe_get(row['_stats_away'], "Corner Kicks")
-                    ]
-                }).set_index("Metric"))
+        # Vykreslení hlavní tabulky s novými sloupci
+        st.dataframe(
+            df[[
+                "Time", "Home", "Tabulka", "Score", "Away", 
+                "SoG", "Total Shots", "xG", "PI", "Signal"
+            ]].style.map(color_signals, subset=['Signal']),
+            use_container_width=True,
+            column_config={
+                "Tabulka": st.column_config.TextColumn("Postavení v lize (H vs A)"),
+                "SoG": st.column_config.TextColumn("Střely na bránu"),
+                "Total Shots": st.column_config.TextColumn("Střely Celkem")
+            }
+        )
+
 else:
-    st.info("👈 API Key nutný.")
+    st.info("👈 Pro spuštění zadej API Key.")
